@@ -17,12 +17,14 @@ export const DEFAULT_TIMEOUT_SEC = 1800;
 /** Grace period after SIGTERM before SIGKILL (seconds). */
 export const DEFAULT_GRACE_SEC = 10;
 
-/** Default model to use if none specified. */
-export const DEFAULT_MODEL = "anthropic/claude-sonnet-4";
-
 /**
- * Valid --provider choices for the hermes CLI.
- * Must stay in sync with `hermes chat --help`.
+ * Known built-in --provider names for the hermes CLI.
+ *
+ * Informational only: hermes intentionally accepts user-defined providers
+ * (from the `providers:` section of config.yaml) as well, so provider
+ * resolution must never reject names that are missing from this list.
+ * Used for model-name inference hints and documentation — not as a
+ * validation gate.
  */
 export const VALID_PROVIDERS = [
   "auto",

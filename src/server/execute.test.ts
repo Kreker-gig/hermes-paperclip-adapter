@@ -1,11 +1,17 @@
 /**
- * Regression tests for wake-context and working-directory resolution.
+ * Regression tests for the server-side execution path.
  *
- * Paperclip passes per-run values (taskId, commentId, workspace, ...) via
- * `ctx.context`; `ctx.config` holds the agent's *static* adapterConfig.
- * These tests pin that contract: reading wake values from adapterConfig
- * always yields undefined, which silently downgraded every run to the
- * "no task" heartbeat prompt and ran Hermes in the server's own directory.
+ * Covers:
+ * - Wake-context resolution: Paperclip passes per-run values (taskId,
+ *   commentId, workspace, ...) via `ctx.context`; `ctx.config` holds the
+ *   agent's *static* adapterConfig. Reading wake values from adapterConfig
+ *   always yields undefined, which silently downgraded every run to the
+ *   "no task" heartbeat prompt and ran Hermes in the server's directory.
+ * - Model handling: a blank model must NOT be overridden with a forced
+ *   default (it used to pin every model-less agent to Anthropic).
+ * - The `--yolo` flag is configurable (default on).
+ * - stderr is only treated as run-failure evidence when the run actually
+ *   failed (non-zero exit / timeout / signal).
  *
  * `runChildProcess` is mocked so no Hermes CLI is required — we assert on
  * the argv/env/cwd the adapter would hand to it.
@@ -18,6 +24,7 @@ import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 const mocks = vi.hoisted(() => ({
   runChildProcess: vi.fn(),
   ensureAbsoluteDirectory: vi.fn(),
+  detectModel: vi.fn(),
 }));
 
 vi.mock("@paperclipai/adapter-utils/server-utils", () => ({
@@ -42,7 +49,7 @@ vi.mock("@paperclipai/adapter-utils/server-utils", () => ({
 // depend on the developer machine's Hermes configuration.
 vi.mock("./detect-model.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./detect-model.js")>();
-  return { ...actual, detectModel: vi.fn(async () => null) };
+  return { ...actual, detectModel: mocks.detectModel };
 });
 
 import {
@@ -121,6 +128,8 @@ beforeEach(() => {
   mocks.runChildProcess.mockResolvedValue(hermesOkResult());
   mocks.ensureAbsoluteDirectory.mockReset();
   mocks.ensureAbsoluteDirectory.mockResolvedValue(undefined);
+  mocks.detectModel.mockReset();
+  mocks.detectModel.mockResolvedValue(null);
 });
 
 // ---------------------------------------------------------------------------
@@ -331,5 +340,112 @@ describe("execute — working directory", () => {
     expect(
       logs.some((line) => line.includes("Warning") && line.includes("/gone")),
     ).toBe(true);
+  });
+});
+// ---------------------------------------------------------------------------
+// execute — model handling
+// ---------------------------------------------------------------------------
+
+describe("execute — model handling", () => {
+  it("omits -m when no model is configured (Hermes uses its own default)", async () => {
+    await execute(makeCtx());
+    const { args } = lastRun();
+    expect(args).not.toContain("-m");
+  });
+
+  it("does not force an anthropic provider when no model is configured", async () => {
+    // Regression: a forced DEFAULT_MODEL used to pin every model-less agent
+    // to claude-sonnet-4 + provider inference "anthropic", which hard-failed
+    // for users without an Anthropic key.
+    await execute(makeCtx());
+    const { args } = lastRun();
+    expect(args).not.toContain("--provider");
+  });
+
+  it("passes -m when a model is configured", async () => {
+    const ctx = makeCtx({ config: { model: "openai/gpt-4o" } });
+    await execute(ctx);
+    const { args } = lastRun();
+    const idx = args.indexOf("-m");
+    expect(idx).toBeGreaterThan(-1);
+    expect(args[idx + 1]).toBe("openai/gpt-4o");
+  });
+
+  it("still infers the provider from an explicitly configured model", async () => {
+    const ctx = makeCtx({ config: { model: "claude-sonnet-4" } });
+    await execute(ctx);
+    const { args } = lastRun();
+    const idx = args.indexOf("--provider");
+    expect(idx).toBeGreaterThan(-1);
+    expect(args[idx + 1]).toBe("anthropic");
+  });
+
+  it("reports the detected Hermes model in the result when model is blank", async () => {
+    mocks.detectModel.mockResolvedValue({
+      model: "gpt-5.4",
+      provider: "copilot",
+      baseUrl: "",
+      apiMode: "",
+      source: "config",
+    });
+    const result = await execute(makeCtx());
+    expect(result.model).toBe("gpt-5.4");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// execute — yolo flag
+// ---------------------------------------------------------------------------
+
+describe("execute — yolo flag", () => {
+  it("passes --yolo by default", async () => {
+    await execute(makeCtx());
+    expect(lastRun().args).toContain("--yolo");
+  });
+
+  it("omits --yolo when yolo is disabled in config", async () => {
+    const ctx = makeCtx({ config: { yolo: false } });
+    await execute(ctx);
+    expect(lastRun().args).not.toContain("--yolo");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// execute — stderr error extraction
+// ---------------------------------------------------------------------------
+
+describe("execute — stderr error extraction", () => {
+  it("does not flag a successful run that emitted error-flavored stderr noise", async () => {
+    // Regression: plugin-import noise on stderr used to set errorMessage
+    // even for exit-0 runs, painting healthy runs red in the Paperclip UI.
+    mocks.runChildProcess.mockResolvedValue({
+      ...hermesOkResult("All done\nsession_id: sess-1"),
+      stderr:
+        "Traceback (most recent call last):\nModuleNotFoundError: optional plugin failed to import",
+    });
+    const result = await execute(makeCtx());
+    expect(result.errorMessage).toBeUndefined();
+  });
+
+  it("extracts error lines when the run failed (non-zero exit)", async () => {
+    mocks.runChildProcess.mockResolvedValue({
+      ...hermesOkResult(""),
+      exitCode: 2,
+      stderr: "Traceback (most recent call last):\nRuntimeError: boom\nINFO: cleanup done",
+    });
+    const result = await execute(makeCtx());
+    expect(result.errorMessage).toContain("RuntimeError: boom");
+    expect(result.errorMessage).not.toContain("INFO: cleanup done");
+  });
+
+  it("extracts error lines when the run timed out", async () => {
+    mocks.runChildProcess.mockResolvedValue({
+      ...hermesOkResult(""),
+      exitCode: null,
+      timedOut: true,
+      stderr: "ERROR: execution exceeded timeout",
+    });
+    const result = await execute(makeCtx());
+    expect(result.errorMessage).toContain("ERROR: execution exceeded timeout");
   });
 });
