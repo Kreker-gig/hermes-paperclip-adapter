@@ -11,7 +11,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { MODEL_PREFIX_PROVIDER_HINTS, VALID_PROVIDERS } from "../shared/constants.js";
+import { MODEL_PREFIX_PROVIDER_HINTS } from "../shared/constants.js";
 
 export interface DetectedModel {
   /** Model name from config (e.g. "gpt-5.4", "anthropic/claude-sonnet-4") */
@@ -108,7 +108,10 @@ export function inferProviderFromModel(model: string): string | undefined {
   const bareName = lower.includes("/") ? lower.split("/").pop()! : lower;
 
   for (const [prefix, hint] of MODEL_PREFIX_PROVIDER_HINTS) {
-    if (bareName.startsWith(prefix)) {
+    // Match against the full model string too, so org-scoped hints like
+    // "huggingface/" work — the bare name never contains the org prefix,
+    // so a bare-name-only check made that hint dead code.
+    if (lower.startsWith(prefix) || bareName.startsWith(prefix)) {
       return hint;
     }
   }
@@ -125,7 +128,14 @@ export function inferProviderFromModel(model: string): string | undefined {
  *   3. Provider inferred from model name prefix
  *   4. "auto" (let Hermes figure it out — lowest priority)
  *
- * Always returns a valid provider string.
+ * Explicit and detected provider names are passed through as-is: hermes
+ * intentionally accepts user-defined providers (from the `providers:`
+ * section of config.yaml), so a name missing from VALID_PROVIDERS is still
+ * valid for the user's Hermes install and hermes validates it at runtime.
+ * Gating on the built-in list silently dropped custom providers and
+ * misrouted runs (review #4).
+ *
+ * Always returns a provider string.
  * The `resolvedFrom` field indicates which source was used, useful for logging.
  */
 export function resolveProvider(options: {
@@ -140,22 +150,24 @@ export function resolveProvider(options: {
 }): { provider: string; resolvedFrom: string } {
   const { explicitProvider, detectedProvider, detectedModel, model } = options;
 
-  // 1. Explicit provider from adapterConfig — user override, always wins
-  if (explicitProvider && (VALID_PROVIDERS as readonly string[]).includes(explicitProvider)) {
-    return { provider: explicitProvider, resolvedFrom: "adapterConfig" };
+  // 1. Explicit provider from adapterConfig — user override, always wins.
+  //    Accepted as-is (may be a user-defined provider from config.yaml).
+  const explicit = explicitProvider?.trim();
+  if (explicit) {
+    return { provider: explicit, resolvedFrom: "adapterConfig" };
   }
 
   // 2. Provider from Hermes config file — but ONLY if the config model matches
   //    the requested model. Otherwise the config provider is for a different model
   //    and would cause exactly the kind of routing bug we're fixing.
+  const detected = detectedProvider?.trim();
   if (
-    detectedProvider &&
+    detected &&
     detectedModel &&
-    (VALID_PROVIDERS as readonly string[]).includes(detectedProvider) &&
     // Config model matches requested model (exact or case-insensitive)
     detectedModel.toLowerCase() === model?.toLowerCase()
   ) {
-    return { provider: detectedProvider, resolvedFrom: "hermesConfig" };
+    return { provider: detected, resolvedFrom: "hermesConfig" };
   }
 
   // 3. Infer from model name prefix

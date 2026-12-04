@@ -69,10 +69,15 @@ export function buildHermesConfig(
     ac.extraArgs = v.extraArgs.split(/\s+/).filter(Boolean);
   }
 
-  // Thinking/reasoning effort
+  // Thinking/reasoning effort.
+  // NOTE: the Hermes CLI flag is `--reasoning LEVEL` (levels: none, minimal,
+  // low, medium, high, xhigh, max, ultra). This used to push
+  // `--reasoning-effort`, which Hermes does not define — argparse rejected
+  // it with "unrecognized arguments" and every run using this setting died
+  // before starting (review #3).
   if (v.thinkingEffort) {
     const existing = (ac.extraArgs as string[]) || [];
-    existing.push("--reasoning-effort", String(v.thinkingEffort));
+    existing.push("--reasoning", String(v.thinkingEffort).trim());
     ac.extraArgs = existing;
   }
 

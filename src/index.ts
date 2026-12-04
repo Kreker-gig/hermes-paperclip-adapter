@@ -66,6 +66,7 @@ tools, persistent memory, session persistence, skills, and MCP support.
 |-------|------|---------|-------------|
 | hermesCommand | string | hermes | Path to hermes CLI binary |
 | verbose | boolean | false | Enable verbose output |
+| yolo | boolean | true | Bypass Hermes dangerous-command approval prompts (--yolo). Agents run without a TTY, so approval prompts would always deny. Set to false to keep them. |
 | extraArgs | string[] | [] | Additional CLI arguments |
 | env | object | {} | Extra environment variables |
 | promptTemplate | string | (default) | Custom prompt template with {{variable}} placeholders |

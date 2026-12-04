@@ -18,7 +18,7 @@ This adapter provides:
 - **Benign stderr reclassification** — MCP init messages and structured logs are reclassified so they don't appear as errors in the UI
 - **Session source tagging** — Sessions are tagged as `tool` source so they don't clutter the user's interactive history
 - **Filesystem checkpoints** — Optional `--checkpoints` for rollback safety
-- **Thinking effort control** — Passes `--reasoning-effort` for thinking/reasoning models
+- **Thinking effort control** — Passes `--reasoning` for thinking/reasoning models
 
 ### Hermes Agent Capabilities
 
@@ -106,7 +106,7 @@ Create issues in Paperclip and assign them to your Hermes agent. On each heartbe
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `model` | string | `anthropic/claude-sonnet-4` | Model in `provider/model` format |
+| `model` | string | *(Hermes configured default)* | Model in `provider/model` format. Leave unset to use the model from `~/.hermes/config.yaml` |
 | `provider` | string | *(auto-detected)* | API provider: `auto`, `openrouter`, `nous`, `openai-codex`, `zai`, `kimi-coding`, `minimax`, `minimax-cn` |
 | `timeoutSec` | number | `300` | Execution timeout in seconds |
 | `graceSec` | number | `10` | Grace period before SIGKILL |
@@ -134,6 +134,7 @@ Available toolsets: `terminal`, `file`, `web`, `browser`, `code_execution`, `vis
 | `hermesCommand` | string | `hermes` | Custom CLI binary path |
 | `verbose` | boolean | `false` | Enable verbose output |
 | `quiet` | boolean | `true` | Quiet mode (clean output, no banner/spinner) |
+| `yolo` | boolean | `true` | Pass `--yolo` to bypass Hermes dangerous-command approval prompts (agents have no TTY, so prompts would always deny) |
 | `extraArgs` | string[] | `[]` | Additional CLI arguments |
 | `env` | object | `{}` | Extra environment variables |
 | `promptTemplate` | string | *(built-in)* | Custom prompt template |

@@ -14,13 +14,80 @@ import type {
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
-import { HERMES_CLI, DEFAULT_MODEL, ADAPTER_TYPE, VALID_PROVIDERS } from "../shared/constants.js";
+import { HERMES_CLI, ADAPTER_TYPE } from "../shared/constants.js";
 import { detectModel, resolveProvider, inferProviderFromModel } from "./detect-model.js";
 
 const execFileAsync = promisify(execFile);
 
 function asString(v: unknown): string | undefined {
   return typeof v === "string" ? v : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// CLI flag compatibility
+// ---------------------------------------------------------------------------
+
+/**
+ * Flags the adapter passes to `hermes chat` by default. Older Hermes builds
+ * reject unknown flags with "unrecognized arguments", which fails every run —
+ * testEnvironment detects that up front instead of at first heartbeat.
+ */
+const REQUIRED_CLI_FLAGS = [
+  "--query",
+  "--quiet",
+  "--provider",
+  "--source",
+  "--max-turns",
+] as const;
+
+/**
+ * Pure helper: which of the `required` flags are absent from the
+ * `hermes chat --help` output? Exported for unit tests.
+ */
+export function findMissingCliFlags(
+  helpOutput: string,
+  required: readonly string[] = REQUIRED_CLI_FLAGS,
+): string[] {
+  return required.filter((flag) => !helpOutput.includes(flag));
+}
+
+async function checkCliFlagSupport(
+  command: string,
+  yoloEnabled: boolean,
+): Promise<AdapterEnvironmentCheck | null> {
+  let helpOutput = "";
+  try {
+    const { stdout } = await execFileAsync(command, ["chat", "--help"], {
+      timeout: 10_000,
+    });
+    helpOutput = stdout;
+  } catch {
+    return {
+      level: "warn",
+      message:
+        "Could not run `hermes chat --help` — CLI flag compatibility not verified",
+      hint: "Make sure the hermes CLI is functional; builds missing --source/--yolo will fail every run",
+      code: "hermes_flag_check_failed",
+    };
+  }
+
+  const required: string[] = yoloEnabled
+    ? [...REQUIRED_CLI_FLAGS, "--yolo"]
+    : [...REQUIRED_CLI_FLAGS];
+  const missing = findMissingCliFlags(helpOutput, required);
+  if (missing.length === 0) {
+    return {
+      level: "info",
+      message: `CLI flag compatibility verified (${required.length} flags supported)`,
+      code: "hermes_flags_ok",
+    };
+  }
+  return {
+    level: "warn",
+    message: `This Hermes build is missing CLI flags the adapter uses: ${missing.join(", ")}`,
+    hint: "Runs will fail with 'unrecognized arguments'. Upgrade Hermes Agent: pip install -U hermes-agent",
+    code: "hermes_cli_flags_missing",
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -264,6 +331,12 @@ export async function testEnvironment(
   // 2. CLI version
   const versionCheck = await checkCliVersion(command);
   if (versionCheck) checks.push(versionCheck);
+
+  // 2b. CLI flag compatibility — the adapter relies on --source/--yolo/etc.;
+  // old Hermes builds reject unknown flags and every run would fail.
+  const yoloEnabled = config.yolo !== false;
+  const flagCheck = await checkCliFlagSupport(command, yoloEnabled);
+  if (flagCheck) checks.push(flagCheck);
 
   // 3. Python available?
   const pythonCheck = await checkPython();

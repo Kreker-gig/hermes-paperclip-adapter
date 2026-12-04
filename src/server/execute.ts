@@ -37,8 +37,6 @@ import {
   HERMES_CLI,
   DEFAULT_TIMEOUT_SEC,
   DEFAULT_GRACE_SEC,
-  DEFAULT_MODEL,
-  VALID_PROVIDERS,
 } from "../shared/constants.js";
 
 import {
@@ -335,7 +333,11 @@ function cleanResponse(raw: string): string {
 // Output parsing
 // ---------------------------------------------------------------------------
 
-function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
+function parseHermesOutput(
+  stdout: string,
+  stderr: string,
+  run: { exitCode: number | null; timedOut: boolean; signal: string | null },
+): ParsedOutput {
   const combined = stdout + "\n" + stderr;
   const result: ParsedOutput = {};
 
@@ -380,8 +382,12 @@ function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
     result.costUsd = parseFloat(costMatch[1]);
   }
 
-  // Check for error patterns in stderr
-  if (stderr.trim()) {
+  // Check for error patterns in stderr — but only when the run actually
+  // failed. Successful runs can still emit "error"-flavored noise on stderr
+  // (optional-plugin import warnings, MCP reconnect messages); treating
+  // those as errorMessage painted healthy runs red in the Paperclip UI.
+  const runFailed = run.exitCode !== 0 || run.timedOut || run.signal !== null;
+  if (runFailed && stderr.trim()) {
     const errorLines = stderr
       .split("\n")
       .filter((line) => /error|exception|traceback|failed/i.test(line))
@@ -405,7 +411,12 @@ export async function execute(
 
   // ── Resolve configuration ──────────────────────────────────────────────
   const hermesCmd = cfgString(config.hermesCommand) || HERMES_CLI;
-  const model = cfgString(config.model) || DEFAULT_MODEL;
+  // Model is optional: when unset, Hermes uses the default model from its
+  // own ~/.hermes/config.yaml. Do NOT force a fallback model here — doing
+  // so silently overrode the user's Hermes configuration and routed every
+  // model-less agent through inference for a model it never asked for
+  // (e.g. hard auth failures for users without an Anthropic key).
+  const model = cfgString(config.model);
   const timeoutSec = cfgNumber(config.timeoutSec) || DEFAULT_TIMEOUT_SEC;
   const graceSec = cfgNumber(config.graceSec) || DEFAULT_GRACE_SEC;
   const maxTurns = cfgNumber(config.maxTurnsPerRun);
@@ -442,6 +453,11 @@ export async function execute(
     detectedModel: detectedConfig?.model,
     model,
   });
+
+  // Model to display/report: the explicit config, else the model from
+  // ~/.hermes/config.yaml (informational — when -m is not passed, Hermes
+  // resolves its own default at runtime).
+  const displayModel = model ?? detectedConfig?.model ?? null;
 
   // ── Build prompt ───────────────────────────────────────────────────────
   // Wake values (task, comment, project) travel in ctx.context, not in the
@@ -481,12 +497,13 @@ export async function execute(
   // Requires hermes-agent >= PR #3255 (feat/session-source-tag).
   args.push("--source", "tool");
 
-  // Bypass Hermes dangerous-command approval prompts.
+  // Bypass Hermes dangerous-command approval prompts (on by default).
   // Paperclip agents run as non-interactive subprocesses with no TTY,
   // so approval prompts would always timeout and deny legitimate commands
   // (curl, python3 -c, etc.). Agents operate in a sandbox — the approval
   // system is designed for human-attended interactive sessions.
-  args.push("--yolo");
+  // Set `yolo: false` in adapterConfig to keep Hermes's approval prompts.
+  if (cfgBoolean(config.yolo) !== false) args.push("--yolo");
 
   // Session resume
   const prevSessionId = cfgString(
@@ -537,7 +554,7 @@ export async function execute(
   // ── Log start ──────────────────────────────────────────────────────────
   await ctx.onLog(
     "stdout",
-    `[hermes] Starting Hermes Agent (model=${model}, provider=${resolvedProvider} [${resolvedFrom}], cwd=${cwd}, timeout=${timeoutSec}s${maxTurns ? `, max_turns=${maxTurns}` : ""})\n`,
+    `[hermes] Starting Hermes Agent (model=${displayModel ?? "(hermes default)"}, provider=${resolvedProvider} [${resolvedFrom}], cwd=${cwd}, timeout=${timeoutSec}s${maxTurns ? `, max_turns=${maxTurns}` : ""})\n`,
   );
   if (prevSessionId) {
     await ctx.onLog(
@@ -579,7 +596,11 @@ export async function execute(
   });
 
   // ── Parse output ───────────────────────────────────────────────────────
-  const parsed = parseHermesOutput(result.stdout || "", result.stderr || "");
+  const parsed = parseHermesOutput(
+    result.stdout || "",
+    result.stderr || "",
+    result,
+  );
 
   await ctx.onLog(
     "stdout",
@@ -595,7 +616,7 @@ export async function execute(
     signal: result.signal,
     timedOut: result.timedOut,
     provider: resolvedProvider,
-    model,
+    model: displayModel,
   };
 
   if (parsed.errorMessage) {
