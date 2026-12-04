@@ -38,6 +38,7 @@ The adapter implements `ServerAdapterModule`:
 npm install
 npm run build     # tsc → dist/
 npm run typecheck # type checking only
+npm test          # vitest run — unit/regression tests (src/**/*.test.ts)
 ```
 
 ## Testing against a local Paperclip instance

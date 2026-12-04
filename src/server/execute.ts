@@ -18,6 +18,8 @@
  *   --source           session source tag for filtering
  */
 
+import { isAbsolute, resolve } from "node:path";
+
 import type {
   AdapterExecutionContext,
   AdapterExecutionResult,
@@ -61,6 +63,98 @@ function cfgStringArray(v: unknown): string[] | undefined {
   return Array.isArray(v) && v.every((i) => typeof i === "string")
     ? (v as string[])
     : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Wake context & working directory
+// ---------------------------------------------------------------------------
+
+function pickString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    const s = cfgString(value);
+    if (s !== undefined) return s;
+  }
+  return undefined;
+}
+
+/** Per-run wake values resolved from the execution context. */
+export interface WakeContext {
+  taskId?: string;
+  taskTitle: string;
+  taskBody: string;
+  commentId?: string;
+  wakeReason: string;
+  companyName: string;
+  projectName: string;
+}
+
+/**
+ * Read the per-run wake values (task assignment, comment wakes, project info).
+ *
+ * Paperclip delivers these via `ctx.context` — the per-run context snapshot.
+ * `ctx.config` is the agent's *static* adapterConfig, so reading wake values
+ * from it always yields undefined: every run would silently degrade to the
+ * "no task" heartbeat prompt and never see its assigned task or waking
+ * comment. The adapterConfig lookups are kept only as a low-priority
+ * fallback for older integrations that stored these values there.
+ *
+ * Field aliases mirror the platform conventions used by the built-in
+ * adapters: the issue id may arrive as `taskId` or `issueId`; the waking
+ * comment as `commentId` or `wakeCommentId`.
+ */
+export function resolveWakeContext(
+  ctx: AdapterExecutionContext,
+  config: Record<string, unknown>,
+): WakeContext {
+  const context = (ctx.context ?? {}) as Record<string, unknown>;
+  return {
+    taskId: pickString(context.taskId, context.issueId, config.taskId),
+    taskTitle: pickString(context.taskTitle, config.taskTitle) ?? "",
+    taskBody: pickString(context.taskBody, config.taskBody) ?? "",
+    commentId: pickString(
+      context.commentId,
+      context.wakeCommentId,
+      config.commentId,
+    ),
+    wakeReason: pickString(context.wakeReason, config.wakeReason) ?? "",
+    companyName: pickString(context.companyName, config.companyName) ?? "",
+    projectName: pickString(context.projectName, config.projectName) ?? "",
+  };
+}
+
+/**
+ * Resolve the working directory for the Hermes child process.
+ *
+ * Priority:
+ *   1. `config.cwd` — explicit override in the agent's adapterConfig
+ *   2. `ctx.context.paperclipWorkspace.cwd` — the per-run workspace
+ *      Paperclip assigned to this run (this is where the work belongs)
+ *   3. `config.workspaceDir` — legacy fallback
+ *   4. the Paperclip server's own directory (last resort)
+ *
+ * Relative paths are resolved against `process.cwd()` so the child process
+ * never receives an ambiguous relative cwd (previously the "." fallback was
+ * passed through and Hermes ran in whatever directory the server happened
+ * to be started from, with no trace in the logs).
+ */
+export function resolveWorkingDirectory(
+  ctx: AdapterExecutionContext,
+  config: Record<string, unknown>,
+): string {
+  const context = (ctx.context ?? {}) as Record<string, unknown>;
+  const workspace = context.paperclipWorkspace;
+  const workspaceCwd =
+    typeof workspace === "object" && workspace !== null
+      ? cfgString((workspace as Record<string, unknown>).cwd)
+      : undefined;
+
+  const raw =
+    cfgString(config.cwd) ||
+    workspaceCwd ||
+    cfgString(config.workspaceDir) ||
+    ".";
+
+  return isAbsolute(raw) ? raw : resolve(process.cwd(), raw);
 }
 
 // ---------------------------------------------------------------------------
@@ -126,17 +220,12 @@ Address the comment, POST a reply if needed, then continue working.
 function buildPrompt(
   ctx: AdapterExecutionContext,
   config: Record<string, unknown>,
+  wake: WakeContext,
 ): string {
   const template = cfgString(config.promptTemplate) || DEFAULT_PROMPT_TEMPLATE;
 
-  const taskId = cfgString(ctx.config?.taskId);
-  const taskTitle = cfgString(ctx.config?.taskTitle) || "";
-  const taskBody = cfgString(ctx.config?.taskBody) || "";
-  const commentId = cfgString(ctx.config?.commentId) || "";
-  const wakeReason = cfgString(ctx.config?.wakeReason) || "";
+  const { taskId, taskTitle, taskBody, commentId, wakeReason, companyName, projectName } = wake;
   const agentName = ctx.agent?.name || "Hermes Agent";
-  const companyName = cfgString(ctx.config?.companyName) || "";
-  const projectName = cfgString(ctx.config?.projectName) || "";
 
   // Build API URL — ensure it has the /api path
   let paperclipApiUrl =
@@ -355,7 +444,10 @@ export async function execute(
   });
 
   // ── Build prompt ───────────────────────────────────────────────────────
-  const prompt = buildPrompt(ctx, config);
+  // Wake values (task, comment, project) travel in ctx.context, not in the
+  // static adapterConfig — see resolveWakeContext().
+  const wake = resolveWakeContext(ctx, config);
+  const prompt = buildPrompt(ctx, config, wake);
 
   // ── Build command args ─────────────────────────────────────────────────
   // Use -Q (quiet) to get clean output: just response + session_id line
@@ -417,8 +509,9 @@ export async function execute(
   if (ctx.runId) env.PAPERCLIP_RUN_ID = ctx.runId;
   if ((ctx as any).authToken && !env.PAPERCLIP_API_KEY)
     env.PAPERCLIP_API_KEY = (ctx as any).authToken;
-  const taskId = cfgString(ctx.config?.taskId);
-  if (taskId) env.PAPERCLIP_TASK_ID = taskId;
+  if (wake.taskId) env.PAPERCLIP_TASK_ID = wake.taskId;
+  if (wake.wakeReason) env.PAPERCLIP_WAKE_REASON = wake.wakeReason;
+  if (wake.commentId) env.PAPERCLIP_WAKE_COMMENT_ID = wake.commentId;
 
   const userEnv = config.env as Record<string, string> | undefined;
   if (userEnv && typeof userEnv === "object") {
@@ -426,18 +519,25 @@ export async function execute(
   }
 
   // ── Resolve working directory ──────────────────────────────────────────
-  const cwd =
-    cfgString(config.cwd) || cfgString(ctx.config?.workspaceDir) || ".";
+  // The per-run workspace lives in ctx.context.paperclipWorkspace.cwd —
+  // reading it from the static adapterConfig always missed it and Hermes
+  // ended up running in the server's own directory.
+  const cwd = resolveWorkingDirectory(ctx, config);
   try {
     await ensureAbsoluteDirectory(cwd);
-  } catch {
-    // Non-fatal
+  } catch (err) {
+    // Non-fatal — but surface it: running in a missing or unexpected
+    // directory is exactly what operators need to see in the run log.
+    await ctx.onLog(
+      "stdout",
+      `[hermes] Warning: working directory "${cwd}" could not be prepared: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
   }
 
   // ── Log start ──────────────────────────────────────────────────────────
   await ctx.onLog(
     "stdout",
-    `[hermes] Starting Hermes Agent (model=${model}, provider=${resolvedProvider} [${resolvedFrom}], timeout=${timeoutSec}s${maxTurns ? `, max_turns=${maxTurns}` : ""})\n`,
+    `[hermes] Starting Hermes Agent (model=${model}, provider=${resolvedProvider} [${resolvedFrom}], cwd=${cwd}, timeout=${timeoutSec}s${maxTurns ? `, max_turns=${maxTurns}` : ""})\n`,
   );
   if (prevSessionId) {
     await ctx.onLog(
